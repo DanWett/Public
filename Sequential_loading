@@ -1,0 +1,120 @@
+def read_data_sequential(self, parsing_settings="ALI", regex_pattern=None, date_format=None, 
+                            file_extension=None, projection_types=["max","max","max"]):
+        """
+        Same as read_data() but loads and projects images sequentially to save RAM.
+        Raw images are discarded immediately after projection.
+        """
+        import gc
+
+        # Run the original read_data but intercept before image loading
+        # by temporarily replacing the loading lines
+        input_path = self.path
+
+        checks = [regex_pattern is not None, date_format is not None, file_extension is not None]
+        if any(checks) and parsing_settings != "custom":
+            raise ValueError("regex_pattern, date_format and file_extension should only be provided if parsing_settings is 'custom'.")
+        if parsing_settings == "custom" and not all(checks):
+            raise ValueError("For 'custom' parsing, all of regex_pattern, date_format, and file_extension must be provided.")
+
+        if parsing_settings == "jinglecells":
+            file_extension = ".dv"
+            date_format = "%y.%m.%d"
+            pattern = re.compile(
+                r'(?P<condition>[a-zA-Z0-9]+)_'
+                r'(?P<donor>BEC\d+)_'
+                r'(?P<time>\d+h)_'
+                r'(?P<date>\d{2}\.\d{2}\.\d{2})'
+                r'(?:\.(?P<sample>\d+))?_'
+                r'(?P<mode1>[A-Z0-9]+)_'
+                r'(?P<mode2>[A-Z0-9]+)\.dv$'
+            )
+        elif parsing_settings == "ALI":
+            file_extension = ".nd2"
+            date_format = "%Y%m%d"
+            pattern = re.compile(
+                r'(?P<prefix>[a-zA-Z0-9]+)_'
+                r'(?P<condition>[a-zA-Z0-9]+)_'
+                r'(?P<temp>[0-9]+)_'
+                r'(?P<host>[a-zA-Z]+)_'
+                r'(?P<donor>D\d+)_'
+                r'(?P<mag>\d+x)_'
+                r'(?P<time>\d+hpi)_'
+                r'(?P<date>\d{8})_'
+                r'(?P<sample>\d+)\.nd2$'
+            )
+        elif parsing_settings == "custom":
+            pattern = re.compile(regex_pattern)
+
+        self.file_extension = file_extension
+        self.date_format = date_format
+        self.regex_pattern = regex_pattern
+
+        filenames = list(input_path.glob(f"*{file_extension}"))
+
+        records = []
+        for file in filenames:
+            match = pattern.match(file.name)
+            if match:
+                data = match.groupdict()
+                data["filename"] = file.name
+                data["filepath"] = str(file.resolve())
+                records.append(data)
+
+        if not records:
+            raise ValueError("No suited files found.")
+
+        df = pd.DataFrame(records)
+        df['sample'] = df['sample'].fillna('00')
+
+        sort_cols = [c for c in ['condition', 'donor', 'time', 'date', 'sample'] if c in df.columns]
+        df.sort_values(by=sort_cols, inplace=True)
+
+        df['replicate'] = df.groupby(['condition', 'donor']).cumcount() + 1
+        sample_index = df.columns.get_loc('sample') + 1
+        df.insert(sample_index, 'replicate', df.pop('replicate'))
+        df['sample_id'] = df["donor"] + "_" + df["replicate"].astype(str)
+        replicate_index = df.columns.get_loc('replicate') + 1
+        df.insert(replicate_index, 'sample_id', df.pop('sample_id'))
+
+        df.reset_index(drop=True, inplace=True)
+
+        if not df.empty:
+            df['date'] = pd.to_datetime(df['date'], format=date_format)
+
+        # Save metadata
+        self.samples_df = df
+        self.img_arrays = None  # never stored in RAM
+        self.projections = [None] * len(df)
+
+        # Sequential load + project + discard
+        print(f"Found {len(df)} images. Loading and projecting sequentially...")
+        for i in range(len(df)):
+            print(f"  [{i+1}/{len(df)}] {df['filename'][i]}")
+            img = AICSImage(df["filepath"][i]).get_image_data("CZYX", T=0)
+
+            # Project each channel
+            img_projections = []
+            for c in range(img.shape[0]):
+                if projection_types[c] == "max":
+                    img_projections.append(np.max(img[c], axis=0))
+                elif projection_types[c] == "mean":
+                    img_projections.append(np.mean(img[c], axis=0))
+                elif projection_types[c] == "min":
+                    img_projections.append(np.min(img[c], axis=0))
+                elif projection_types[c] == "sum":
+                    img_projections.append(np.sum(img[c], axis=0))
+                elif "perc_" in projection_types[c]:
+                    perc = int(projection_types[c].split("_")[-1])
+                    img_projections.append(np.percentile(img[c], perc, axis=0))
+            self.projections[i] = np.stack(img_projections, axis=0)
+            self.projections_types = projection_types
+
+            del img
+            gc.collect()
+
+        print(f"Done. All {len(df)} images projected. Raw images not kept in RAM.")
+        return df, self.projections
+
+        Attach to the CellAnalyzer instance
+        import types
+        ca.read_data_sequential = types.MethodType(read_data_sequential, ca)
